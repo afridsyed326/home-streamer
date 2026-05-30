@@ -3,6 +3,9 @@ import Hls from "hls.js";
 import axios from "axios";
 
 const API = "http://192.168.1.167:4000";
+const LS_KEY = (name) => `hls_resume_${name}`;
+const SAVE_INTERVAL_MS = 60_000; // save every 1 minute
+const RESUME_THRESHOLD = 30;     // only offer resume if > 30s in
 
 // ─── utils ────────────────────────────────────────────────────────────────────
 
@@ -24,7 +27,6 @@ const IconFull     = () => <svg viewBox="0 0 24 24" fill="currentColor" classNam
 const IconX        = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>;
 const IconFilm     = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z"/></svg>;
 
-// Seek-back 10s
 const IconSeekBack = () => (
   <svg viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
     <path d="M11.99 5V1l-5 5 5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6h-2c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/>
@@ -32,7 +34,6 @@ const IconSeekBack = () => (
   </svg>
 );
 
-// Seek-forward 10s
 const IconSeekFwd = () => (
   <svg viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
     <path d="M12.01 5V1l5 5-5 5V7c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6h2c0 4.42-3.58 8-8 8s-8-3.58-8-8 3.58-8 8-8z"/>
@@ -40,13 +41,44 @@ const IconSeekFwd = () => (
   </svg>
 );
 
+// ─── resume toast ─────────────────────────────────────────────────────────────
+
+function ResumeToast({ time, onResume, onDismiss }) {
+  return (
+    <div
+      className="absolute top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-4 py-3 rounded border border-amber-400/40 bg-zinc-900/95 shadow-xl"
+      style={{ backdropFilter: "blur(8px)", minWidth: 280 }}
+    >
+      <div className="flex flex-col gap-0.5 flex-1">
+        <span className="text-amber-400 text-xs font-semibold tracking-widest uppercase">Resume playback?</span>
+        <span className="text-zinc-400 text-xs">Last watched at <span className="text-zinc-200 tabular-nums">{fmtTime(time)}</span></span>
+      </div>
+      <div className="flex gap-2 shrink-0">
+        <button
+          onClick={onResume}
+          className="px-3 py-1 text-xs bg-amber-400 text-zinc-900 font-semibold rounded hover:bg-amber-300 transition-colors tracking-wider"
+        >
+          Resume
+        </button>
+        <button
+          onClick={onDismiss}
+          className="px-3 py-1 text-xs border border-zinc-700 text-zinc-400 rounded hover:border-zinc-500 hover:text-zinc-200 transition-colors"
+        >
+          Start over
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ─── component ────────────────────────────────────────────────────────────────
 
 export default function VideoPlayer() {
-  const videoRef     = useRef(null);
-  const hlsRef       = useRef(null);
-  const pollRef      = useRef(null);
-  const hideTimer    = useRef(null);
+  const videoRef      = useRef(null);
+  const hlsRef        = useRef(null);
+  const pollRef       = useRef(null);
+  const hideTimer     = useRef(null);
+  const saveTimer     = useRef(null);   // ← interval for periodic position saving
   const playerAreaRef = useRef(null);
 
   const [videos,       setVideos]       = useState([]);
@@ -66,9 +98,54 @@ export default function VideoPlayer() {
   const [showCtrl,  setShowCtrl]  = useState(true);
   const [scrubbing, setScrubbing] = useState(false);
 
-  // Keep a ref so callbacks always see current playing state without stale closure
+  // ── resume state ────────────────────────────────────────────────────────────
+  const [resumeTime,    setResumeTime]    = useState(null);  // pending resume position
+  const [showResume,    setShowResume]    = useState(false); // whether toast is visible
+  const pendingResumeRef = useRef(null);                     // resolved after HLS ready
+
   const playingRef = useRef(playing);
   useEffect(() => { playingRef.current = playing; }, [playing]);
+
+  // ── localStorage helpers ────────────────────────────────────────────────────
+
+  const savePosition = useCallback((name, time) => {
+    if (!name || !time || time < RESUME_THRESHOLD) return;
+    try {
+      localStorage.setItem(LS_KEY(name), String(Math.floor(time)));
+    } catch {}
+  }, []);
+
+  const loadPosition = useCallback((name) => {
+    try {
+      const v = localStorage.getItem(LS_KEY(name));
+      return v ? parseInt(v, 10) : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const clearPosition = useCallback((name) => {
+    try { localStorage.removeItem(LS_KEY(name)); } catch {}
+  }, []);
+
+  // ── periodic save (every minute while playing) ──────────────────────────────
+
+  const startPeriodicSave = useCallback((name) => {
+    clearInterval(saveTimer.current);
+    saveTimer.current = setInterval(() => {
+      const v = videoRef.current;
+      if (v && !v.paused && v.currentTime > RESUME_THRESHOLD) {
+        savePosition(name, v.currentTime);
+      }
+    }, SAVE_INTERVAL_MS);
+  }, [savePosition]);
+
+  const stopPeriodicSave = useCallback((name) => {
+    clearInterval(saveTimer.current);
+    // Flush current position immediately on stop
+    const v = videoRef.current;
+    if (v && name) savePosition(name, v.currentTime);
+  }, [savePosition]);
 
   // ── fetch video list ────────────────────────────────────────────────────────
 
@@ -85,10 +162,13 @@ export default function VideoPlayer() {
     hlsRef.current?.destroy();
     clearInterval(pollRef.current);
     clearTimeout(hideTimer.current);
-  }, []);
+    clearInterval(saveTimer.current);
+    // Final position save
+    const v = videoRef.current;
+    if (v && selected) savePosition(selected, v.currentTime);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── auto-hide controls ──────────────────────────────────────────────────────
-  // Show controls, then after 3 s of no movement (and while playing) hide them.
 
   const scheduleHide = useCallback(() => {
     clearTimeout(hideTimer.current);
@@ -102,7 +182,6 @@ export default function VideoPlayer() {
     scheduleHide();
   }, [scheduleHide]);
 
-  // When playback stops, always show controls; when it starts, start the timer.
   useEffect(() => {
     if (!playing) {
       clearTimeout(hideTimer.current);
@@ -139,7 +218,13 @@ export default function VideoPlayer() {
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.currentTime = 0;
+        // Apply pending resume position if the user accepted it
+        if (pendingResumeRef.current != null) {
+          video.currentTime = pendingResumeRef.current;
+          pendingResumeRef.current = null;
+        } else {
+          video.currentTime = 0;
+        }
         if (probedDuration > 0) setDuration(probedDuration);
         video.play().catch(() => {});
       });
@@ -152,6 +237,10 @@ export default function VideoPlayer() {
       hlsRef.current = hls;
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = snapshotUrl;
+      if (pendingResumeRef.current != null) {
+        video.currentTime = pendingResumeRef.current;
+        pendingResumeRef.current = null;
+      }
       video.play().catch(() => {});
     }
   }, []);
@@ -190,8 +279,13 @@ export default function VideoPlayer() {
 
   // ── select & start video ────────────────────────────────────────────────────
 
-  const startVideo = useCallback(async (name) => {
+  const startVideo = useCallback(async (name, resumeAt = null) => {
     if (selected === name && streamStatus === "ready") return;
+
+    // Save position of currently playing video before switching
+    if (selected && selected !== name) {
+      stopPeriodicSave(selected);
+    }
 
     hlsRef.current?.destroy();
     clearInterval(pollRef.current);
@@ -205,6 +299,21 @@ export default function VideoPlayer() {
     setDuration(0);
     setSegments(0);
     setPlaying(false);
+    setShowResume(false);
+    setResumeTime(null);
+
+    // Store the resume position so mountHls can apply it after manifest parse
+    pendingResumeRef.current = resumeAt;
+
+    // Check localStorage for saved position (only show toast if no explicit resumeAt)
+    if (resumeAt === null) {
+      const saved = loadPosition(name);
+      if (saved && saved > RESUME_THRESHOLD) {
+        setResumeTime(saved);
+        setShowResume(true);
+        // Don't set pendingResumeRef here — wait for user choice
+      }
+    }
 
     try {
       const { data } = await axios.get(`${API}/stream/${encodeURIComponent(name)}`);
@@ -216,6 +325,7 @@ export default function VideoPlayer() {
         const dur = data.duration || 0;
         if (dur) setDuration(dur);
         mountHls(url, dur);
+        startPeriodicSave(name);
       } else {
         pollStatus(name, url);
       }
@@ -223,7 +333,32 @@ export default function VideoPlayer() {
       setStreamStatus("error");
       setErrorMsg(err.response?.data?.error || "Failed to start stream");
     }
-  }, [selected, streamStatus, pollStatus, mountHls]);
+  }, [selected, streamStatus, pollStatus, mountHls, loadPosition, startPeriodicSave, stopPeriodicSave]);
+
+  // Start periodic save once stream becomes ready
+  useEffect(() => {
+    if (streamStatus === "ready" && selected) {
+      startPeriodicSave(selected);
+    }
+  }, [streamStatus, selected, startPeriodicSave]);
+
+  // ── resume handlers ─────────────────────────────────────────────────────────
+
+  const handleResume = () => {
+    setShowResume(false);
+    const v = videoRef.current;
+    if (!v || !resumeTime) return;
+    v.currentTime = resumeTime;
+    setCurrentT(resumeTime);
+    v.play().catch(() => {});
+  };
+
+  const handleDismiss = () => {
+    setShowResume(false);
+    clearPosition(selected);
+    const v = videoRef.current;
+    if (v) { v.currentTime = 0; v.play().catch(() => {}); }
+  };
 
   // ── video element events ────────────────────────────────────────────────────
 
@@ -237,7 +372,6 @@ export default function VideoPlayer() {
     }
   };
 
-  // Sync React state directly from the native video events — source of truth.
   const onPlay  = () => setPlaying(true);
   const onPause = () => setPlaying(false);
 
@@ -247,11 +381,7 @@ export default function VideoPlayer() {
     e?.stopPropagation();
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) {
-      v.play().catch(() => {});
-    } else {
-      v.pause();
-    }
+    if (v.paused) { v.play().catch(() => {}); } else { v.pause(); }
   };
 
   const seekBy = (seconds) => (e) => {
@@ -294,6 +424,7 @@ export default function VideoPlayer() {
   };
 
   const stopVideo = () => {
+    stopPeriodicSave(selected);
     hlsRef.current?.destroy();
     clearInterval(pollRef.current);
     if (selected) axios.delete(`${API}/stop/${selected}`).catch(() => {});
@@ -303,6 +434,8 @@ export default function VideoPlayer() {
     setPlaying(false);
     setCurrentT(0);
     setDuration(0);
+    setShowResume(false);
+    setResumeTime(null);
   };
 
   const progress = duration ? (currentT / duration) * 100 : 0;
@@ -326,6 +459,11 @@ export default function VideoPlayer() {
           );
           pointer-events: none;
         }
+        @keyframes slideDown {
+          from { opacity: 0; transform: translateX(-50%) translateY(-8px); }
+          to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+        }
+        .resume-toast { animation: slideDown 0.2s ease; }
       `}</style>
 
       {/* ── header ── */}
@@ -364,8 +502,9 @@ export default function VideoPlayer() {
               </div>
             )}
             {videos.map((v) => {
-              const isActive = selected === v;
-              const ext = v.split(".").pop().toUpperCase();
+              const isActive  = selected === v;
+              const ext       = v.split(".").pop().toUpperCase();
+              const savedTime = loadPosition(v);
               return (
                 <button
                   key={v}
@@ -384,9 +523,19 @@ export default function VideoPlayer() {
                   `}>
                     {ext}
                   </span>
-                  <span className={`text-xs leading-relaxed break-all ${isActive ? "text-amber-300" : "text-zinc-400 group-hover:text-zinc-200"}`}>
-                    {v}
-                  </span>
+                  <div className="flex-1 min-w-0">
+                    <span className={`text-xs leading-relaxed break-all ${isActive ? "text-amber-300" : "text-zinc-400 group-hover:text-zinc-200"}`}>
+                      {v}
+                    </span>
+                    {/* Show saved progress indicator */}
+                    {savedTime && savedTime > RESUME_THRESHOLD && !isActive && (
+                      <div className="flex items-center gap-1 mt-0.5">
+                        <div className="text-[9px] text-zinc-600 tracking-wider">
+                          ⏱ {fmtTime(savedTime)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </button>
               );
             })}
@@ -422,6 +571,17 @@ export default function VideoPlayer() {
           >
             {/* scanline overlay */}
             <div className="scanline absolute inset-0 z-10 opacity-30" />
+
+            {/* ── resume toast ── */}
+            {showResume && resumeTime && streamStatus === "ready" && (
+              <div className="resume-toast">
+                <ResumeToast
+                  time={resumeTime}
+                  onResume={handleResume}
+                  onDismiss={handleDismiss}
+                />
+              </div>
+            )}
 
             {/* idle */}
             {streamStatus === "idle" && (
@@ -469,7 +629,6 @@ export default function VideoPlayer() {
               </div>
             )}
 
-            {/* video element — click on the video area itself toggles play */}
             <video
               ref={videoRef}
               className={`absolute inset-0 w-full h-full object-contain transition-opacity duration-300 ${streamStatus === "ready" ? "opacity-100" : "opacity-0"}`}
@@ -489,7 +648,6 @@ export default function VideoPlayer() {
               <div
                 className={`absolute inset-x-0 bottom-0 z-30 transition-opacity duration-300 ${showCtrl ? "opacity-100" : "opacity-0 pointer-events-none"}`}
               >
-                {/* gradient */}
                 <div className="h-36 bg-linear-to-t from-black/90 via-black/50 to-transparent" />
 
                 <div className="absolute inset-x-0 bottom-0 px-5 pb-4 space-y-3">
@@ -511,49 +669,26 @@ export default function VideoPlayer() {
                   {/* buttons row */}
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-4">
-
-                      {/* seek back 10s */}
-                      <button
-                        onClick={seekBy(-10)}
-                        className="text-zinc-300 hover:text-amber-400 transition-colors"
-                        title="Seek back 10s"
-                      >
+                      <button onClick={seekBy(-10)} className="text-zinc-300 hover:text-amber-400 transition-colors" title="Seek back 10s">
                         <IconSeekBack />
                       </button>
-
-                      {/* play / pause */}
-                      <button
-                        onClick={togglePlay}
-                        className="text-zinc-100 hover:text-amber-400 transition-colors"
-                        title={playing ? "Pause" : "Play"}
-                      >
+                      <button onClick={togglePlay} className="text-zinc-100 hover:text-amber-400 transition-colors" title={playing ? "Pause" : "Play"}>
                         {playing ? <IconPause /> : <IconPlay />}
                       </button>
-
-                      {/* seek forward 10s */}
-                      <button
-                        onClick={seekBy(10)}
-                        className="text-zinc-300 hover:text-amber-400 transition-colors"
-                        title="Seek forward 10s"
-                      >
+                      <button onClick={seekBy(10)} className="text-zinc-300 hover:text-amber-400 transition-colors" title="Seek forward 10s">
                         <IconSeekFwd />
                       </button>
-
-                      {/* volume */}
                       <div className="flex items-center gap-2">
                         <button onClick={toggleMute} className="text-zinc-400 hover:text-amber-400 transition-colors">
                           {muted || volume === 0 ? <IconMute /> : <IconVol />}
                         </button>
                         <input
-                          type="range"
-                          min={0} max={1} step={0.02}
+                          type="range" min={0} max={1} step={0.02}
                           value={muted ? 0 : volume}
                           onChange={changeVolume}
                           className="w-20 accent-amber-400 cursor-pointer"
                         />
                       </div>
-
-                      {/* time */}
                       <span className="text-zinc-400 text-xs tabular-nums">
                         {fmtTime(currentT)}
                         <span className="text-zinc-700 mx-1">/</span>
@@ -562,18 +697,10 @@ export default function VideoPlayer() {
                     </div>
 
                     <div className="flex items-center gap-3">
-                      <button
-                        onClick={stopVideo}
-                        className="text-zinc-600 hover:text-red-400 transition-colors"
-                        title="Stop & close"
-                      >
+                      <button onClick={stopVideo} className="text-zinc-600 hover:text-red-400 transition-colors" title="Stop & close">
                         <IconX />
                       </button>
-                      <button
-                        onClick={toggleFullscreen}
-                        className="text-zinc-400 hover:text-amber-400 transition-colors"
-                        title="Fullscreen"
-                      >
+                      <button onClick={toggleFullscreen} className="text-zinc-400 hover:text-amber-400 transition-colors" title="Fullscreen">
                         <IconFull />
                       </button>
                     </div>
