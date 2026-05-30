@@ -490,7 +490,7 @@ export default function VideoPlayer() {
                 className={`absolute inset-x-0 bottom-0 z-30 transition-opacity duration-300 ${showCtrl ? "opacity-100" : "opacity-0 pointer-events-none"}`}
               >
                 {/* gradient */}
-                <div className="h-36 bg-gradient-to-t from-black/90 via-black/50 to-transparent" />
+                <div className="h-36 bg-linear-to-t from-black/90 via-black/50 to-transparent" />
 
                 <div className="absolute inset-x-0 bottom-0 px-5 pb-4 space-y-3">
                   {/* seek bar */}
