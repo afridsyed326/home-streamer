@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import Hls from "hls.js";
 import axios from "axios";
 
-const API = "http://192.168.1.167:4000";
+const API = "http://192.168.1.171:4000";
 const LS_KEY = (name) => `hls_resume_${name}`;
 const SAVE_INTERVAL_MS = 60_000; // save every 1 minute
 const RESUME_THRESHOLD = 30;     // only offer resume if > 30s in
@@ -483,7 +483,7 @@ export default function VideoPlayer() {
       <div className="flex flex-1 overflow-hidden">
 
         {/* ── sidebar ── */}
-        <aside className="w-72 border-r border-zinc-800 flex flex-col overflow-hidden shrink-0">
+        <aside className="w-72 border-r border-zinc-800 flex flex-col shrink-0 h-[93vh] overflow-scroll">
           <div className="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
             <IconFilm />
             <span className="text-xs tracking-widest uppercase text-zinc-400">Library</span>
