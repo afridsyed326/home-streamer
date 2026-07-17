@@ -17,6 +17,13 @@ function fmtTime(s) {
   return [h, m, sec].map(n => String(n).padStart(2, "0")).join(":");
 }
 
+function audioTrackLabel(t, i) {
+  if (!t) return `Track ${i + 1}`;
+  if (t.name && t.name.trim()) return t.name;
+  if (t.lang && t.lang !== "und") return t.lang.toUpperCase();
+  return `Track ${i + 1}`;
+}
+
 // ─── icons ────────────────────────────────────────────────────────────────────
 
 const IconPlay     = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-6 h-6"><path d="M8 5v14l11-7z"/></svg>;
@@ -26,6 +33,7 @@ const IconMute     = () => <svg viewBox="0 0 24 24" fill="currentColor" classNam
 const IconFull     = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>;
 const IconX        = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>;
 const IconFilm     = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z"/></svg>;
+const IconAudio    = () => <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><path d="M12 3a1 1 0 0 0-1 1v6.17l-4.59 4.58A1.5 1.5 0 0 0 7.5 17H10v3a1 1 0 0 0 2 0v-3h2.5a1.5 1.5 0 0 0 1.06-2.56L11 10.17V4a1 1 0 0 0-1-1zm7.5 5.5-1.42 1.42A5.98 5.98 0 0 1 19 14a5.98 5.98 0 0 1-1.92 4.08L18.5 19.5A7.96 7.96 0 0 0 21 14a7.96 7.96 0 0 0-1.5-5.5z"/></svg>;
 
 const IconSeekBack = () => (
   <svg viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
@@ -71,6 +79,37 @@ function ResumeToast({ time, onResume, onDismiss }) {
   );
 }
 
+// ─── audio track menu ───────────────────────────────────────────────────────
+
+function AudioTrackMenu({ tracks, currentId, onSelect, onClose }) {
+  return (
+    <div
+      className="absolute bottom-10 right-0 z-40 w-48 bg-zinc-900/95 border border-zinc-700 rounded shadow-xl overflow-hidden"
+      style={{ backdropFilter: "blur(8px)" }}
+      onMouseLeave={onClose}
+    >
+      <div className="px-3 py-2 text-[10px] tracking-widest uppercase text-zinc-500 border-b border-zinc-800">
+        Audio Track
+      </div>
+      {tracks.map((t, i) => {
+        const active = t.id === currentId;
+        return (
+          <button
+            key={t.id}
+            onClick={() => onSelect(t.id)}
+            className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors ${
+              active ? "bg-amber-400/10 text-amber-300" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            }`}
+          >
+            <span className="truncate">{audioTrackLabel(t, i)}</span>
+            {active && <span className="text-amber-400 ml-2">●</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 // ─── component ────────────────────────────────────────────────────────────────
 
 export default function VideoPlayer() {
@@ -97,6 +136,11 @@ export default function VideoPlayer() {
   const [segments,  setSegments]  = useState(0);
   const [showCtrl,  setShowCtrl]  = useState(true);
   const [scrubbing, setScrubbing] = useState(false);
+
+  // ── multi-audio-track state ─────────────────────────────────────────────────
+  const [audioTracks,       setAudioTracks]       = useState([]);   // [{id, name, lang}]
+  const [currentAudioId,    setCurrentAudioId]    = useState(null); // hls.js internal track id (number)
+  const [showAudioMenu,     setShowAudioMenu]     = useState(false);
 
   // ── resume state ────────────────────────────────────────────────────────────
   const [resumeTime,    setResumeTime]    = useState(null);  // pending resume position
@@ -191,15 +235,15 @@ export default function VideoPlayer() {
     }
   }, [playing, scheduleHide]);
 
-  // ── mount HLS when URL ready ────────────────────────────────────────────────
+  // ── mount HLS when master playlist URL ready ────────────────────────────────
 
   const mountHls = useCallback((url, probedDuration) => {
     const video = videoRef.current;
     if (!video) return;
 
     hlsRef.current?.destroy();
-
-    const snapshotUrl = url.replace("/playlist/", "/snapshot-playlist/");
+    setAudioTracks([]);
+    setCurrentAudioId(null);
 
     if (probedDuration > 0) setDuration(probedDuration);
 
@@ -214,11 +258,12 @@ export default function VideoPlayer() {
         fragLoadingMaxRetryTimeout: 4000,
       });
 
-      hls.loadSource(snapshotUrl);
+      // url is the HLS master playlist — it references the video
+      // rendition plus one AUDIO group entry per audio track.
+      hls.loadSource(url);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        // Apply pending resume position if the user accepted it
         if (pendingResumeRef.current != null) {
           video.currentTime = pendingResumeRef.current;
           pendingResumeRef.current = null;
@@ -229,6 +274,16 @@ export default function VideoPlayer() {
         video.play().catch(() => {});
       });
 
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
+        setAudioTracks(data.audioTracks || []);
+        const active = (data.audioTracks || []).find(t => t.default) || data.audioTracks?.[0];
+        if (active) setCurrentAudioId(active.id);
+      });
+
+      hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_evt, data) => {
+        setCurrentAudioId(data.id);
+      });
+
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR) return;
         if (data.fatal) setErrorMsg(`HLS error: ${data.details}`);
@@ -236,13 +291,22 @@ export default function VideoPlayer() {
 
       hlsRef.current = hls;
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = snapshotUrl;
+      // Native HLS (Safari) — the browser handles the AUDIO group itself;
+      // exposed to the user via video.audioTracks, not this custom menu.
+      video.src = url;
       if (pendingResumeRef.current != null) {
         video.currentTime = pendingResumeRef.current;
         pendingResumeRef.current = null;
       }
       video.play().catch(() => {});
     }
+  }, []);
+
+  // ── select an audio track ───────────────────────────────────────────────────
+
+  const selectAudioTrack = useCallback((id) => {
+    if (hlsRef.current) hlsRef.current.audioTrack = id;
+    setShowAudioMenu(false);
   }, []);
 
   // ── poll status until segments ready ───────────────────────────────────────
@@ -301,6 +365,9 @@ export default function VideoPlayer() {
     setPlaying(false);
     setShowResume(false);
     setResumeTime(null);
+    setAudioTracks([]);
+    setCurrentAudioId(null);
+    setShowAudioMenu(false);
 
     // Store the resume position so mountHls can apply it after manifest parse
     pendingResumeRef.current = resumeAt;
@@ -436,9 +503,13 @@ export default function VideoPlayer() {
     setDuration(0);
     setShowResume(false);
     setResumeTime(null);
+    setAudioTracks([]);
+    setCurrentAudioId(null);
+    setShowAudioMenu(false);
   };
 
   const progress = duration ? (currentT / duration) * 100 : 0;
+  const currentAudioTrack = audioTracks.find(t => t.id === currentAudioId);
 
   // ─────────────────────────────────────────────────────────────────────────────
 
@@ -697,6 +768,31 @@ export default function VideoPlayer() {
                     </div>
 
                     <div className="flex items-center gap-3">
+                      {/* audio track selector — only shown when there's more than one track */}
+                      {audioTracks.length > 1 && (
+                        <div className="relative">
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setShowAudioMenu(s => !s); }}
+                            className={`flex items-center gap-1.5 text-xs tracking-wider transition-colors ${
+                              showAudioMenu ? "text-amber-400" : "text-zinc-400 hover:text-amber-400"
+                            }`}
+                            title="Audio track"
+                          >
+                            <IconAudio />
+                            <span className="hidden sm:inline max-w-[80px] truncate">
+                              {currentAudioTrack ? audioTrackLabel(currentAudioTrack, 0) : "Audio"}
+                            </span>
+                          </button>
+                          {showAudioMenu && (
+                            <AudioTrackMenu
+                              tracks={audioTracks}
+                              currentId={currentAudioId}
+                              onSelect={selectAudioTrack}
+                              onClose={() => setShowAudioMenu(false)}
+                            />
+                          )}
+                        </div>
+                      )}
                       <button onClick={stopVideo} className="text-zinc-600 hover:text-red-400 transition-colors" title="Stop & close">
                         <IconX />
                       </button>
@@ -731,6 +827,9 @@ export default function VideoPlayer() {
               </span>
               {streamStatus === "buffering" && (
                 <span className="text-zinc-700">{segments} seg</span>
+              )}
+              {audioTracks.length > 1 && streamStatus === "ready" && (
+                <span className="text-zinc-700">{audioTracks.length} audio tracks</span>
               )}
             </div>
             <div className="flex items-center gap-3 text-zinc-800">
